@@ -215,6 +215,19 @@ def snapshot_result(snapshot_id):
 
 # ------------------------------------------------------------------ HTTP API
 
+class BadRequest(Exception):
+    """The client sent something we cannot use. It gets status 400 and nothing is stored."""
+
+
+def is_count(x):
+    return type(x) is int and x >= 0
+
+
+def check(condition, message):
+    if not condition:
+        raise BadRequest(message)
+
+
 HANDLERS = {"chat": on_chat, "kv": on_kv, "transfer": on_transfer, "marker": on_marker}
 
 
@@ -230,7 +243,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def body(self):
-        return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
+        except ValueError:
+            raise BadRequest("the body is not JSON")
+        check(isinstance(body, dict), "the body must be a JSON object")
+        return body
 
     def do_GET(self):
         if self.path == "/health":
@@ -253,15 +271,27 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
-        body = self.body()
+        try:
+            self.post(self.body())
+        except BadRequest as e:
+            self.reply(400, {"error": str(e)})
+
+    def do_PUT(self):
+        try:
+            self.put(self.body())
+        except BadRequest as e:
+            self.reply(400, {"error": str(e)})
+
+    def post(self, body):
         if self.path == "/internal":            # from another node, not from a client
             receive(body["from"], body["messages"])
             return self.reply(200, {})
         if self.path == "/say":
+            check(isinstance(body.get("text"), str), "text must be a string")
             return self.reply(200, say(body["text"]))
         if self.path == "/transfer":
-            if body["to"] not in channels or body["amount"] <= 0:
-                return self.reply(400, {"error": "need another node and a positive amount"})
+            check(body.get("to") in PEER_IDS, "to must be another node")
+            check(is_count(body.get("amount")) and body["amount"] > 0, "amount must be a positive integer")
             return self.reply(200, transfer(body["to"], body["amount"]))
         if self.path == "/snapshot":
             snapshot_id = str(uuid.uuid4())
@@ -269,11 +299,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"id": snapshot_id})
         self.reply(404, {"error": "not found"})
 
-    def do_PUT(self):
+    def put(self, body):
         if not self.path.startswith("/kv/"):
             return self.reply(404, {"error": "not found"})
-        body = self.body()
-        self.reply(200, put(unquote(self.path[len("/kv/"):]), body["value"], body.get("context") or {}))
+        context = body.get("context") or {}
+        check("value" in body, "value is missing")
+        check(isinstance(context, dict) and all(n in ALL and is_count(c) for n, c in context.items()),
+              "context must be a vector clock")
+        self.reply(200, put(unquote(self.path[len("/kv/"):]), body["value"], context))
 
     def log_message(self, *args):
         pass
